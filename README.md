@@ -171,11 +171,11 @@ When a health check is removed:
 Each `HealthCheckRunner` loops forever:
 
 1. read the health check definition
-2. sleep for the configured interval
-3. execute the probe
-4. update local health status
-5. register the updated health check back into Consul
-6. if the check status changed, emit an event to the node aggregator
+2. execute the probe immediately
+3. update local health status (one successful probe marks the check passing)
+4. register the updated health check back into Consul
+5. if the check status changed, emit an event to the node aggregator
+6. sleep for the configured interval before the next probe
 
 Supported check types:
 
@@ -207,6 +207,8 @@ The probe logic lives in `src/checkers.rs`.
 - wraps the connection attempt in a Tokio timeout
 
 ### Probe scheduling
+
+The first probe runs immediately when a runner starts, including when a check definition changes. Later probes wait for the configured interval after the previous probe and catalog update complete. Services remain in their initial state until the probe result is published; there is no optimistic passing status.
 
 The interval comes from the Consul check definition:
 

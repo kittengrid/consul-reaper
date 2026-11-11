@@ -14,6 +14,9 @@ use tracing::{debug, error, info};
 
 const DEFAULT_DELETE_THRESHOLD: usize = 3;
 
+#[cfg(test)]
+mod health_check_runner_tests;
+
 async fn perform_health_check<T: HealthChecker + std::fmt::Debug>(
     checker: T,
     health_check_name: &str,
@@ -99,7 +102,8 @@ impl HealthCheckRunner {
                     let definition = definition.unwrap();
                     let interval = definition.interval_in_seconds();
 
-                    tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+                    // Probe immediately on registration; only subsequent checks
+                    // wait for the configured interval.
                     match definition.check_type() {
                         consul::CheckType::Http => {
                             let checker = checkers::HTTPChecker::from(&definition);
@@ -179,6 +183,8 @@ impl HealthCheckRunner {
                             );
                         }
                     }
+
+                    tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
                 }
             }
         });
