@@ -147,7 +147,7 @@ For each node, `watch_health_checks(node_name)` yields health check lifecycle ev
 ### Added
 When a health check is added:
 
-- its current Consul status is pushed into the node status channel as `CheckStatusEvent::Upsert`
+- registration is pushed into the node status channel as `CheckStatusEvent::Registered` (not a completed probe result)
 - a new `HealthCheckRunner` task is started for that check
 - the runner is stored in `tasks`
 
@@ -155,10 +155,11 @@ When a health check is added:
 When a health check is updated:
 
 - the latest Consul status is pushed into the node status channel
-- the previous runner is stopped
-- a new runner is created from the updated definition
+- status-only and metadata-only updates keep the existing runner, startup deadline, and failure counter
+- metadata is refreshed for subsequent probe publications without interrupting the timer
+- only a changed check definition (URL/address, interval, timeout, or type), or an already-finished task, replaces the runner
 
-This means updates currently restart the runner unconditionally.
+In particular, the runner's own Consul status writes do not trigger new immediate probes.
 
 ### Removed
 When a health check is removed:
@@ -175,7 +176,7 @@ Each `HealthCheckRunner` loops forever:
 3. update local health status (one successful probe marks the check passing)
 4. register the updated health check back into Consul
 5. if the check status changed, emit an event to the node aggregator
-6. sleep for the configured interval before the next probe
+6. wait 1 second between startup failures, otherwise wait the configured interval
 
 Supported check types:
 
@@ -208,7 +209,11 @@ The probe logic lives in `src/checkers.rs`.
 
 ### Probe scheduling
 
-The first probe runs immediately when a runner starts, including when a check definition changes. Later probes wait for the configured interval after the previous probe and catalog update complete. Services remain in their initial state until the probe result is published; there is no optimistic passing status.
+The first probe runs immediately when a runner starts, including when a check definition changes. Until the first success, failed startup probes retry 1 second after the previous probe and catalog update complete. One success publishes `passing` immediately and switches to the configured interval.
+
+Fast startup retries have a time-based grace period of `interval × delete_threshold` (30 seconds for a 10-second interval and the default threshold of 3). Failed probes remain `warning` during this window, not `passing`. A failed probe at or after the deadline becomes `critical` and subsequent probes use the normal interval. An in-flight probe is still bounded by its configured timeout; the grace deadline does not cancel probes. A successful probe at any point recovers the check.
+
+Intervals and failure thresholds are clamped to at least 1, avoiding busy loops. Status-only updates do not reset the startup deadline.
 
 The interval comes from the Consul check definition:
 
@@ -220,7 +225,7 @@ If parsing fails, the Consul helper falls back to its internal default interval.
 
 A check is not marked critical on the first failure.
 
-The runner maintains a consecutive failure counter. The threshold is configurable with `--delete-threshold` and defaults to:
+After the first successful probe, the runner maintains a consecutive failure counter. Before that success, startup uses the time-based grace period described above. The threshold is configurable with `--delete-threshold` and defaults to:
 
 ```text
 3

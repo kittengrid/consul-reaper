@@ -92,7 +92,7 @@ impl std::fmt::Display for CheckStatus {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct CheckDefinition {
     #[serde(rename = "Script", skip_serializing_if = "Option::is_none")]
     pub(crate) script: Option<String>,

@@ -9,6 +9,7 @@ use serde_json::json;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info};
 
@@ -37,6 +38,61 @@ async fn perform_health_check<T: HealthChecker + std::fmt::Debug>(
 
 struct HealthCheckRunner {
     task: tokio::task::JoinHandle<()>,
+    check: tokio::sync::watch::Sender<consul::HealthCheck>,
+}
+
+/// Fast startup retries must not consume the normal failure budget faster.
+struct CheckSchedule {
+    interval: Duration,
+    startup_grace: Duration,
+    startup_finished: bool,
+    consecutive_failures: usize,
+    failure_threshold: usize,
+}
+
+impl CheckSchedule {
+    fn new(interval_seconds: u64, failure_threshold: usize) -> Self {
+        let interval = Duration::from_secs(interval_seconds.max(1));
+        let failure_threshold = failure_threshold.max(1);
+        Self {
+            interval,
+            startup_grace: interval
+                .saturating_mul(u32::try_from(failure_threshold).unwrap_or(u32::MAX)),
+            startup_finished: false,
+            consecutive_failures: 0,
+            failure_threshold,
+        }
+    }
+
+    fn record_result(&mut self, passed: bool, elapsed: Duration) -> consul::CheckStatus {
+        if passed {
+            self.startup_finished = true;
+            self.consecutive_failures = 0;
+            return consul::CheckStatus::Passing;
+        }
+        if !self.startup_finished {
+            if elapsed < self.startup_grace {
+                return consul::CheckStatus::Warning;
+            }
+            self.startup_finished = true;
+            self.consecutive_failures = self.failure_threshold;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        }
+        if self.consecutive_failures >= self.failure_threshold {
+            consul::CheckStatus::Critical
+        } else {
+            consul::CheckStatus::Warning
+        }
+    }
+
+    fn next_delay(&self) -> Duration {
+        if self.startup_finished {
+            self.interval
+        } else {
+            Duration::from_secs(1)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +125,7 @@ impl HealthCheckRunner {
         status_tx: mpsc::UnboundedSender<CheckStatusEvent>,
         delete_threshold: usize,
     ) -> Result<Self, Error> {
+        let (check, latest_check) = tokio::sync::watch::channel(health_check.clone());
         let task = tokio::spawn({
             let consul = consul.clone();
             let mut health_check = health_check.clone();
@@ -89,10 +146,20 @@ impl HealthCheckRunner {
             }
 
             async move {
-                let mut consecutive_times_critical = 0;
+                let mut schedule = CheckSchedule::new(
+                    health_check
+                        .definition
+                        .as_ref()
+                        .unwrap()
+                        .interval_in_seconds(),
+                    delete_threshold,
+                );
+                let started = tokio::time::Instant::now();
                 let mut last_reported_status: Option<consul::CheckStatus> = None;
 
                 loop {
+                    // Refresh metadata without resetting probe scheduling.
+                    health_check = latest_check.borrow().clone();
                     let definition = health_check.definition.clone();
                     if definition.is_none() {
                         error!("Health check definition is None, skipping.");
@@ -100,59 +167,28 @@ impl HealthCheckRunner {
                     }
 
                     let definition = definition.unwrap();
-                    let interval = definition.interval_in_seconds();
 
-                    // Probe immediately on registration; only subsequent checks
-                    // wait for the configured interval.
-                    match definition.check_type() {
+                    // Probe immediately, then retry startup failures quickly.
+                    let result = match definition.check_type() {
                         consul::CheckType::Http => {
                             let checker = checkers::HTTPChecker::from(&definition);
-                            match perform_health_check(checker, &health_check.name, "HTTP").await {
-                                Ok(_) => {
-                                    health_check.set_status(consul::CheckStatus::Passing);
-                                    consecutive_times_critical = 0;
-                                }
-                                Err(_) => {
-                                    consecutive_times_critical += 1;
-                                    if consecutive_times_critical < delete_threshold {
-                                        health_check.set_status(consul::CheckStatus::Warning);
-                                    }
-                                }
-                            }
+                            perform_health_check(checker, &health_check.name, "HTTP").await
                         }
                         consul::CheckType::Tcp => {
                             let checker = checkers::TCPChecker::from(&definition);
-                            match perform_health_check(checker, &health_check.name, "TCP").await {
-                                Ok(_) => {
-                                    health_check.set_status(consul::CheckStatus::Passing);
-                                    consecutive_times_critical = 0;
-                                }
-                                Err(_) => {
-                                    consecutive_times_critical += 1;
-                                    if consecutive_times_critical < delete_threshold {
-                                        health_check.set_status(consul::CheckStatus::Warning);
-                                    }
-                                }
-                            }
+                            perform_health_check(checker, &health_check.name, "TCP").await
                         }
                         _ => {
                             error!("Not implemented: Health check type supported yet.");
                             break;
                         }
-                    }
-                    if consecutive_times_critical >= delete_threshold {
-                        health_check.set_status(consul::CheckStatus::Critical);
-
+                    };
+                    health_check
+                        .set_status(schedule.record_result(result.is_ok(), started.elapsed()));
+                    if health_check.status == consul::CheckStatus::Critical {
                         error!(
-                            "Health check {} failed {} times consecutively, marking as critical.",
-                            health_check.name, consecutive_times_critical
-                        );
-                    }
-
-                    if consecutive_times_critical > delete_threshold {
-                        error!(
-                            "Health check {} failed more than {} times consecutively, keeping it critical.",
-                            health_check.name, delete_threshold
+                            "Health check {} exhausted its failure grace, marking as critical.",
+                            health_check.name
                         );
                     }
 
@@ -184,12 +220,21 @@ impl HealthCheckRunner {
                         }
                     }
 
-                    tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
+                    tokio::time::sleep(schedule.next_delay()).await;
                 }
             }
         });
 
-        Ok(Self { task })
+        Ok(Self { task, check })
+    }
+
+    /// Our own status writes must not create new runners or reset failure grace.
+    fn update(&self, check: &consul::HealthCheck) -> bool {
+        if self.task.is_finished() || self.check.borrow().definition != check.definition {
+            return false;
+        }
+        self.check.send_replace(check.clone());
+        true
     }
 
     fn stop(&mut self) {
@@ -286,9 +331,14 @@ impl NodeHealthChecker {
                                     check: check.clone(),
                                 });
 
-                                if let Some(mut health_checker) =
-                                    tasks.write().await.remove(&check_key)
+                                let mut runners = tasks.write().await;
+                                if runners
+                                    .get(&check_key)
+                                    .is_some_and(|runner| runner.update(&check))
                                 {
+                                    continue;
+                                }
+                                if let Some(mut health_checker) = runners.remove(&check_key) {
                                     health_checker.stop();
                                 }
 
@@ -298,9 +348,9 @@ impl NodeHealthChecker {
                                     status_tx.clone(),
                                     delete_threshold,
                                 ) {
-                                    tasks.write().await.insert(check_key, health_checker);
+                                    runners.insert(check_key, health_checker);
 
-                                    info!("Healthcheck updated: {:?}", check);
+                                    info!("Healthcheck definition updated: {:?}", check);
                                 }
                             }
                             HealthCheckEvent::Error(err) => {
