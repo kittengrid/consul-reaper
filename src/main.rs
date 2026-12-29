@@ -8,9 +8,8 @@ use serde_json::json;
 
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
 const DEFAULT_DELETE_THRESHOLD: usize = 3;
@@ -23,7 +22,7 @@ async fn perform_health_check<T: HealthChecker + std::fmt::Debug>(
     health_check_name: &str,
     check_type: &str,
 ) -> Result<(), checkers::HealthCheckError> {
-    info!("Running health: {:?}", checker);
+    info!("Running health check {}: {:?}", health_check_name, checker);
     match checker.check().await {
         Ok(_) => {
             debug!("{} check succeeded for: {}", check_type, health_check_name);
@@ -126,8 +125,8 @@ impl HealthCheckRunner {
         delete_threshold: usize,
     ) -> Result<Self, Error> {
         let (check, latest_check) = tokio::sync::watch::channel(health_check.clone());
-        let task = tokio::spawn({
-            let consul = consul.clone();
+        let probe = {
+            let status_tx = status_tx.clone();
             let mut health_check = health_check.clone();
 
             if health_check.definition.is_none() {
@@ -200,16 +199,15 @@ impl HealthCheckRunner {
                             );
 
                             if last_reported_status.as_ref() != Some(&health_check.status) {
-                                if let Err(e) = status_tx.send(CheckStatusEvent::Upsert {
-                                    check: health_check.clone(),
-                                }) {
-                                    error!(
-                                        "Failed to send status update for health check {}: {}",
-                                        health_check.name, e
-                                    );
-                                } else {
-                                    last_reported_status = Some(health_check.status.clone());
+                                if status_tx
+                                    .send(CheckStatusEvent::Upsert {
+                                        check: health_check.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    break;
                                 }
+                                last_reported_status = Some(health_check.status.clone());
                             }
                         }
                         Err(e) => {
@@ -222,6 +220,14 @@ impl HealthCheckRunner {
 
                     tokio::time::sleep(schedule.next_delay()).await;
                 }
+            }
+        };
+        let task = tokio::spawn(async move {
+            // Retirement also cancels a pending probe, write or interval sleep.
+            tokio::select! {
+                biased;
+                _ = status_tx.closed() => {},
+                _ = probe => {},
             }
         });
 
@@ -237,13 +243,20 @@ impl HealthCheckRunner {
         true
     }
 
-    fn stop(&mut self) {
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+// A bare JoinHandle detaches on drop, including during watcher cancellation.
+impl Drop for HealthCheckRunner {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }
 
 struct NodeHealthChecker {
-    tasks: Arc<RwLock<HashMap<String, HealthCheckRunner>>>,
     consul: consul::Consul,
     node: consul::Node,
     events_webhook_url: String,
@@ -260,7 +273,6 @@ impl NodeHealthChecker {
         delete_threshold: usize,
     ) -> Self {
         Self {
-            tasks: Arc::new(RwLock::new(HashMap::new())),
             consul,
             node,
             events_webhook_url,
@@ -271,17 +283,17 @@ impl NodeHealthChecker {
     }
 
     async fn stop(&mut self) {
-        for (_, mut health_checker) in self.tasks.write().await.drain() {
-            health_checker.stop();
+        // Closing the status receiver signals retirement to the check watcher
+        // and every runner. Join them before the node deletion webhook.
+        if let Some(watcher) = &mut self.node_watcher {
+            watcher.abort();
+            let _ = watcher.await;
         }
-
-        if let Some(check_watcher) = self.check_watcher.take() {
-            check_watcher.abort();
+        if let Some(watcher) = &mut self.check_watcher {
+            let _ = watcher.await;
         }
-
-        if let Some(node_watcher) = self.node_watcher.take() {
-            node_watcher.abort();
-        }
+        self.node_watcher = None;
+        self.check_watcher = None;
     }
 
     fn start(&mut self) {
@@ -290,13 +302,22 @@ impl NodeHealthChecker {
             let node_name = self.node.name.clone();
             let consul = self.consul.clone();
             let check_watcher = tokio::spawn({
-                let tasks = self.tasks.clone();
-                let status_tx = status_tx.clone();
                 let delete_threshold = self.delete_threshold;
 
                 async move {
+                    // Only this task can install runners. Stop consuming events
+                    // before draining, even if a final status echo is ready.
+                    let mut runners = HashMap::new();
                     let mut stream = consul.watch_health_checks(&node_name);
-                    while let Some(event) = stream.next().await {
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            _ = status_tx.closed() => break,
+                            event = stream.next() => match event {
+                                Some(event) => event,
+                                None => break,
+                            },
+                        };
                         match event {
                             HealthCheckEvent::Added(check) => {
                                 let check_key = check.key();
@@ -310,17 +331,15 @@ impl NodeHealthChecker {
                                     status_tx.clone(),
                                     delete_threshold,
                                 ) {
-                                    tasks.write().await.insert(check_key, health_checker);
+                                    runners.insert(check_key, health_checker);
 
                                     info!("Healthcheck added: {:?}", check);
                                 }
                             }
                             HealthCheckEvent::Removed(check) => {
                                 let check_key = check.key();
-                                if let Some(mut health_checker) =
-                                    tasks.write().await.remove(&check_key)
-                                {
-                                    health_checker.stop();
+                                if let Some(runner) = runners.remove(&check_key) {
+                                    runner.stop().await;
                                 }
 
                                 let _ = status_tx.send(CheckStatusEvent::Removed { check });
@@ -331,15 +350,14 @@ impl NodeHealthChecker {
                                     check: check.clone(),
                                 });
 
-                                let mut runners = tasks.write().await;
                                 if runners
                                     .get(&check_key)
                                     .is_some_and(|runner| runner.update(&check))
                                 {
                                     continue;
                                 }
-                                if let Some(mut health_checker) = runners.remove(&check_key) {
-                                    health_checker.stop();
+                                if let Some(runner) = runners.remove(&check_key) {
+                                    runner.stop().await;
                                 }
 
                                 if let Ok(health_checker) = HealthCheckRunner::try_new(
@@ -357,6 +375,9 @@ impl NodeHealthChecker {
                                 error!("Error watching check: {}", err);
                             }
                         }
+                    }
+                    for runner in runners.into_values() {
+                        runner.stop().await;
                     }
                 }
             });
@@ -436,6 +457,8 @@ impl NodeHealthChecker {
                                         "Node {} deregistered because all health checks are critical.",
                                         node.name
                                     );
+                                    // Do not wait for the catalog watch to catch up.
+                                    return;
                                 }
                                 Err(e) => {
                                     error!(
@@ -455,6 +478,18 @@ impl NodeHealthChecker {
 
             self.check_watcher = Some(check_watcher);
             self.node_watcher = Some(node_watcher);
+        }
+    }
+}
+
+impl Drop for NodeHealthChecker {
+    fn drop(&mut self) {
+        // The parent watch may itself be cancelled or replace a map entry.
+        for watcher in [&self.node_watcher, &self.check_watcher]
+            .into_iter()
+            .flatten()
+        {
+            watcher.abort();
         }
     }
 }
@@ -613,9 +648,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Consul address: {}", args.consul_http_addr);
     let consul = consul::Consul::from_url(&args.consul_http_addr)?;
 
-    let node_health_checkers: Arc<RwLock<HashMap<String, NodeHealthChecker>>> =
-        Arc::new(RwLock::new(HashMap::new()));
-
     info!("Starting Consul Node Reaper...");
 
     let node_task = tokio::spawn({
@@ -623,6 +655,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let webhook_client = reqwest::Client::new();
 
         async move {
+            let mut node_health_checkers = HashMap::new();
             let mut stream = consul.watch_nodes(
                 &("Meta.external_probe == \"true\" and Meta.wg_network == \"".to_string()
                     + &args.wg_network
@@ -642,16 +675,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         node_health_checker.start();
 
-                        node_health_checkers
-                            .write()
-                            .await
-                            .insert(node.name.clone(), node_health_checker);
+                        node_health_checkers.insert(node.name.clone(), node_health_checker);
                     }
                     NodeEvent::Removed(node) => {
                         info!("Node removed {:?}", node);
 
                         if let Some(mut node_health_checker) =
-                            node_health_checkers.write().await.remove(&node.name)
+                            node_health_checkers.remove(&node.name)
                         {
                             node_health_checker.stop().await;
                         }
