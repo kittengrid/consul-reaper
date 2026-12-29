@@ -149,7 +149,7 @@ When a health check is added:
 
 - registration is pushed into the node status channel as `CheckStatusEvent::Registered` (not a completed probe result)
 - a new `HealthCheckRunner` task is started for that check
-- the runner is stored in `tasks`
+- the per-node check watcher owns the runner, keyed by check ID
 
 ### Updated
 When a health check is updated:
@@ -164,7 +164,7 @@ In particular, the runner's own Consul status writes do not trigger new immediat
 ### Removed
 When a health check is removed:
 
-- the runner is stopped with `abort()`
+- the runner is cancelled and joined before the watcher processes another event
 - the check is removed from the node-local status map via `CheckStatusEvent::Removed`
 
 ## 3. Health check execution
@@ -328,23 +328,17 @@ The per-node aggregator deregisters a node only when every tracked check for tha
 
 - `consul.deregister_node(node.clone().into())`
 
-This removes the node from the Consul catalog. The main node watcher then receives a removal event, stops per-node tasks, and sends the delete webhook.
+After a successful deregistration the status aggregator exits immediately. Closing its status channel cancels the check watch and probes, even if the catalog still returns the old checks. A failed deregistration does not stop monitoring.
+
+When the main node watcher observes removal (whether initiated by the reaper or another client), it waits for both per-node tasks to finish before sending the delete webhook. An address can be reused by a different node, so a late status update must not restart a probe for the old node.
 
 ---
 
 ## Important in-memory state
 
-### `NodeHealthChecker.tasks`
+### Runner ownership
 
-```rust
-Arc<RwLock<HashMap<String, HealthCheckRunner>>>
-```
-
-This stores the active runner task for each health check on the node.
-
-Used for:
-- replacing runners on check updates
-- stopping runners on check removal
+Each check watcher owns its own `HashMap<String, HealthCheckRunner>`. The watcher stops accepting events before cancelling and joining the runners. No other task can insert a runner during cleanup. Dropping a runner also aborts its task so cancellation cannot detach a background probe.
 
 ### Node status channel
 
@@ -464,8 +458,8 @@ cargo run -- \
 ### 1. Watch streams are async but internally poll Consul
 Node and health check watches are implemented as streams over internal polling/diffing, currently at a 1-second cadence.
 
-### 2. Health check updates restart runner tasks
-`HealthCheckEvent::Updated` stops and recreates the runner even if the update may only be a status change.
+### 2. Health check definition changes restart runner tasks
+A changed definition cancels and joins the old runner before starting its replacement. Status and metadata updates alone preserve the running probe and its schedule.
 
 ### 3. Only HTTP and TCP probes are supported
 Script-based checks are explicitly unsupported.

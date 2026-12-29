@@ -1,5 +1,135 @@
 use super::*;
 use std::time::Duration;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+fn test_check(server: &MockServer) -> serde_json::Value {
+    json!({
+        "Node": "test-node", "CheckID": "ready", "Name": "ready",
+        "Status": "critical", "ModifyIndex": 1,
+        "Definition": {"Interval": "1s", "Timeout": "60s", "HTTP": format!("{}/ready", server.uri())}
+    })
+}
+
+async fn wait_for_request(server: &MockServer, path: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let requests = server.received_requests().await.unwrap();
+            if requests.iter().any(|request| request.url.path() == path) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing request to {path}"));
+}
+
+#[tokio::test]
+async fn dropping_a_runner_cancels_an_in_flight_probe_instead_of_detaching_it() {
+    let server = MockServer::start().await;
+    Mock::given(path("/ready"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let runner = HealthCheckRunner::try_new(
+        serde_json::from_value(test_check(&server)).unwrap(),
+        consul::Consul::from_url(&server.uri()).unwrap(),
+        tx,
+        3,
+    )
+    .unwrap();
+    wait_for_request(&server, "/ready").await;
+    drop(runner);
+    // The probe owns the only sender. It must not outlive its map entry.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn start_node(server: &MockServer) -> NodeHealthChecker {
+    Mock::given(path("/v1/health/node/test-node"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([test_check(server)])))
+        .mount(server)
+        .await;
+    Mock::given(path("/v1/catalog/node-services/test-node"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Services": []})))
+        .mount(server)
+        .await;
+    Mock::given(path("/v1/catalog/register"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    let mut node = consul::Node::default();
+    node.name = "test-node".into();
+    let mut checker = NodeHealthChecker::new(
+        node,
+        consul::Consul::from_url(&server.uri()).unwrap(),
+        server.uri(),
+        1,
+    );
+    checker.start();
+    checker
+}
+
+#[tokio::test]
+async fn external_removal_joins_both_watchers_during_a_slow_probe() {
+    let server = MockServer::start().await;
+    Mock::given(path("/ready"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    let mut checker = start_node(&server).await;
+    let checks = checker.check_watcher.as_ref().unwrap().abort_handle();
+    let status = checker.node_watcher.as_ref().unwrap().abort_handle();
+    wait_for_request(&server, "/ready").await;
+    tokio::time::timeout(Duration::from_secs(1), checker.stop())
+        .await
+        .expect("retirement waited for the probe timeout");
+    assert!(checks.is_finished() && status.is_finished());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path() == "/v1/catalog/register")
+    );
+}
+
+#[tokio::test]
+async fn reaping_stops_probes_even_before_the_catalog_reports_removal() {
+    let server = MockServer::start().await;
+    Mock::given(path("/ready"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/catalog/deregister"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut checker = start_node(&server).await;
+    wait_for_request(&server, "/v1/catalog/deregister").await;
+    // Consul still returns the old check. The watcher must exit without any
+    // help from NodeEvent::Removed, rather than scheduling another probe.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !checker.check_watcher.as_ref().unwrap().is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("check watcher outlived deregistration");
+    checker.stop().await;
+    let requests = server.received_requests().await.unwrap();
+    for path in ["/ready", "/v1/catalog/register"] {
+        assert_eq!(
+            requests.iter().filter(|r| r.url.path() == path).count(),
+            2,
+            "{path}"
+        );
+    }
+}
 
 async fn first_probe(http_status: Option<usize>, expected_status: consul::CheckStatus) {
     let mut server = mockito::Server::new_async().await;
@@ -39,13 +169,13 @@ async fn first_probe(http_status: Option<usize>, expected_status: consul::CheckS
     .unwrap();
     let consul = consul::Consul::from_url(&server.url()).unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut runner = HealthCheckRunner::try_new(check, consul, tx, 3).unwrap();
+    let runner = HealthCheckRunner::try_new(check, consul, tx, 3).unwrap();
 
     // A 60-second interval must not delay the initial probe or catalog update.
     let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
     if !matches!(&event, Ok(Some(CheckStatusEvent::Upsert { check })) if check.status == expected_status)
     {
-        runner.stop();
+        runner.stop().await;
         panic!("Expected immediate {expected_status:?} update, got {event:?}");
     }
     let Some(CheckStatusEvent::Upsert { mut check }) = event.unwrap() else {
@@ -70,7 +200,7 @@ async fn first_probe(http_status: Option<usize>, expected_status: consul::CheckS
     );
     // Subsequent probes still wait: there must be no tight polling loop.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    runner.stop();
+    runner.stop().await;
     registration.assert_async().await;
     if let Some(probe) = probe {
         probe.assert_async().await;
@@ -182,7 +312,7 @@ async fn startup_failure_retries_in_one_second_then_returns_to_normal_interval()
         "Definition": {"Interval": "60s", "Timeout": "1s", "HTTP": format!("{}/ready", server.url())}
     })).unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut runner = HealthCheckRunner::try_new(
+    let runner = HealthCheckRunner::try_new(
         check,
         consul::Consul::from_url(&server.url()).unwrap(),
         tx,
@@ -218,7 +348,7 @@ async fn startup_failure_retries_in_one_second_then_returns_to_normal_interval()
     assert!(runner.update(&check));
     // Wait past the startup cadence: a third probe would fail the expectations.
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    runner.stop();
+    runner.stop().await;
     healthy.assert_async().await;
     registration.assert_async().await;
 }

@@ -102,14 +102,6 @@ async fn wait_for_webhook_after<F>(
     .expect("timed out waiting for webhook request");
 }
 
-async fn wait_for_next_webhook<F>(server: &MockServer, timeout: Duration, matches: F)
-where
-    F: Fn(&wiremock::Request) -> bool,
-{
-    let start_at = received_request_count(server).await;
-    wait_for_webhook_after(server, start_at, timeout, matches).await;
-}
-
 async fn run_while_waiting_for_webhook<F, Fut, T>(
     server: &MockServer,
     timeout: Duration,
@@ -156,6 +148,8 @@ async fn reaper_sends_events_webhooks_for_node_and_service_lifecycle() {
 
     let mut service = HttpService::new().await.unwrap();
     let service_id = "events-webhook-service";
+    // The first probe can pass before we observe the registration webhook.
+    let before_registration = received_request_count(&webhook).await;
     run_while_waiting_for_webhook(
         &webhook,
         Duration::from_secs(10),
@@ -198,14 +192,19 @@ async fn reaper_sends_events_webhooks_for_node_and_service_lifecycle() {
     println!("Registered service {} on node {}", service_id, node_name);
 
     println!("Waiting for service {} to become healthy", service_id);
-    wait_for_next_webhook(&webhook, Duration::from_secs(10), |request| {
-        let body = json_body(request);
-        request.method.as_str() == "PATCH"
-            && request.url.path() == "/service"
-            && body["service"]["id"] == service_id
-            && body["service"]["meta"]["id"] == service_id
-            && body["network_status"] == "healthy"
-    })
+    wait_for_webhook_after(
+        &webhook,
+        before_registration,
+        Duration::from_secs(10),
+        |request| {
+            let body = json_body(request);
+            request.method.as_str() == "PATCH"
+                && request.url.path() == "/service"
+                && body["service"]["id"] == service_id
+                && body["service"]["meta"]["id"] == service_id
+                && body["network_status"] == "healthy"
+        },
+    )
     .await;
 
     println!(
@@ -262,6 +261,15 @@ async fn reaper_sends_events_webhooks_for_node_and_service_lifecycle() {
         });
     let ((), (), ()) = tokio::join!(unhealthy_wait, node_deleted_wait, service.stop());
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A replacement may immediately reuse this address. Once the delete
+    // webhook arrives, not even a single connection from the old check is OK.
+    let replacement = tokio::net::TcpListener::bind(("127.0.0.1", service.port()))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), replacement.accept())
+            .await
+            .is_err()
+    );
     assert!(!consul_node_exists(&node_name).await);
 }
